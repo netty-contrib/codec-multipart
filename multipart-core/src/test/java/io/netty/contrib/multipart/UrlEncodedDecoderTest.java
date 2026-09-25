@@ -392,4 +392,68 @@ class UrlEncodedDecoderTest {
             }
         });
     }
+
+    /**
+     * Decode {@code input} with {@link UrlEncodedDecoder#decodeComponent(ByteBuf, boolean, boolean)} in pieces of the
+     * given size, carrying over the undecoded remainder of each piece like the vintage decoder does.
+     */
+    private static String decodePiecewise(UrlEncodedDecoder decoder, String input, int pieceSize) {
+        byte[] bytes = input.getBytes(StandardCharsets.US_ASCII);
+        ByteBuf result = Unpooled.buffer();
+        ByteBuf carry = Unpooled.EMPTY_BUFFER;
+        try {
+            for (int i = 0; i < bytes.length || i == 0; i += pieceSize) {
+                boolean last = i + pieceSize >= bytes.length;
+                ByteBuf piece = Unpooled.wrappedBuffer(carry,
+                        Unpooled.wrappedBuffer(bytes, i, Math.min(pieceSize, bytes.length - i)).asReadOnly());
+                carry = Unpooled.EMPTY_BUFFER;
+                try {
+                    ByteBuf decoded = decoder.decodeComponent(piece, false, last);
+                    result.writeBytes(decoded);
+                    decoded.release();
+                    Assertions.assertTrue(last ? !piece.isReadable() : piece.readableBytes() <= 2);
+                    carry = piece.copy();
+                } finally {
+                    piece.release();
+                }
+            }
+            Assertions.assertFalse(carry.isReadable());
+            return result.toString(StandardCharsets.ISO_8859_1);
+        } finally {
+            carry.release();
+            result.release();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"a%41b", "%4%41", "%%%41", "%z%41", "%%", "%4%", "%%4", "%41%", "%%%%%%", "a+b%2B%", "%4"})
+    public void decodeComponentPiecewise(String input) {
+        for (Set<DecoderQuirk> quirks : Arrays.asList(
+                EnumSet.noneOf(DecoderQuirk.class),
+                EnumSet.of(DecoderQuirk.REFUSE_SHORT_PERCENT_DECODE),
+                EnumSet.of(DecoderQuirk.REFUSE_NON_HEX_PERCENT_DECODE))) {
+            UrlEncodedDecoder decoder = (UrlEncodedDecoder) PostBodyDecoder.builder()
+                    .enableQuirks(quirks.toArray(new DecoderQuirk[0]))
+                    .forUrlEncodedData();
+            try {
+                String whole;
+                try {
+                    whole = decodePiecewise(decoder, input, input.length());
+                } catch (FormDecoderException e) {
+                    whole = null;
+                }
+                for (int pieceSize = 1; pieceSize < input.length(); pieceSize++) {
+                    String piecewise;
+                    try {
+                        piecewise = decodePiecewise(decoder, input, pieceSize);
+                    } catch (FormDecoderException e) {
+                        piecewise = null;
+                    }
+                    Assertions.assertEquals(whole, piecewise, "quirks: " + quirks + ", piece size: " + pieceSize);
+                }
+            } finally {
+                decoder.close();
+            }
+        }
+    }
 }

@@ -438,9 +438,9 @@ public class HttpPostStandardRequestDecoder implements InterfaceHttpPostRequestD
                     currentAttribute.addContent(Unpooled.EMPTY_BUFFER, true);
                     // in netty 4, decoding happens late
                     // decodeComponent does not modify the attribute content, which may be shared with the
-                    // caller's HttpContent buffer. It takes ownership of this retained reference.
-                    ByteBuf bb = decoder.decodeComponent(currentAttribute.getByteBuf().retain(), false);
-                    currentAttribute.setContent(bb);
+                    // caller's HttpContent buffer. It advances the reader index of its input, so pass a duplicate.
+                    currentAttribute.setContent(
+                            decoder.decodeComponent(currentAttribute.getByteBuf().duplicate(), false, true));
 
                     addHttpData(currentAttribute);
                     currentAttribute = null;

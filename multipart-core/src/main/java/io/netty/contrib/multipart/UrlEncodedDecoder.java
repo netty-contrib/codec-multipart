@@ -94,10 +94,7 @@ final class UrlEncodedDecoder extends AbstractDecoder implements VintageAccess.U
                                 key = decodeAttribute(keyByteBuf.toString(charset), charset);
                             } else {
                                 // whatwg spec first does percent decoding, then utf-8 decoding
-                                ByteBuf undecodedKey = keyByteBuf;
-                                // decodeComponent takes ownership
-                                keyByteBuf = null;
-                                ByteBuf decodedKey = decodeComponent(undecodedKey, true);
+                                ByteBuf decodedKey = decodeComponent(keyByteBuf, true, true);
                                 try {
                                     key = decodedKey.toString(charset);
                                 } finally {
@@ -307,7 +304,11 @@ final class UrlEncodedDecoder extends AbstractDecoder implements VintageAccess.U
         }
         ByteBuf b = undecodedContent;
         undecodedContent = null;
-        return decodeComponent(b, false);
+        try {
+            return decodeComponent(b, false, true);
+        } finally {
+            b.release();
+        }
     }
 
     @Override
@@ -318,28 +319,43 @@ final class UrlEncodedDecoder extends AbstractDecoder implements VintageAccess.U
     }
 
     /**
-     * Percent-decode the given buffer. The input buffer is never modified, because it may be shared with the caller
-     * (e.g. a slice of a buffer passed to {@link #add(ByteBuf)}) or be read-only. If the input contains no escape
-     * sequences, it is returned as-is. Otherwise, the decoded data is written to a newly allocated buffer.
+     * Percent-decode the readable bytes of the given buffer. The input buffer content is never modified, because it
+     * may be shared with the caller (e.g. a slice of a buffer passed to {@link #add(ByteBuf)}) or be read-only. If
+     * the input contains no escape sequences, a retained slice of it is returned. Otherwise, the decoded data is
+     * written to a newly allocated buffer.
+     * <p>
+     * A component may be decoded in multiple pieces. If {@code last} is {@code false}, decoding stops before a
+     * {@code %} that is followed by fewer than two bytes, because it may be the start of an escape sequence that
+     * continues in the next piece. Every escape sequence before it is decoded with the same lookahead as if the
+     * component was decoded in one piece.
      *
-     * @param buffer The buffer to decode. Ownership is transferred to this method, also on failure
-     * @param key Whether this is a key, for the error message
-     * @return The decoded buffer, owned by the caller
+     * @param buffer The buffer to decode. Ownership stays with the caller. On return, its reader index is advanced
+     *               past the decoded bytes, and the remaining readable bytes (at most two, and only if {@code last} is
+     *               {@code false}) must be prepended to the next piece
+     * @param key    Whether this is a key, for the error message
+     * @param last   Whether this is the last (or only) piece of the component
+     * @return The decoded bytes, owned by the caller
      */
     @Override
-    public ByteBuf decodeComponent(ByteBuf buffer, boolean key) {
+    public ByteBuf decodeComponent(ByteBuf buffer, boolean key, boolean last) {
         int firstEscape = buffer.forEachByte(FIND_ESCAPE);
         if (firstEscape == -1) {
-            return buffer;
+            return buffer.readRetainedSlice(buffer.readableBytes());
         }
+        int end = buffer.writerIndex();
         ByteBuf decoded = null;
         try {
             decoded = buffer.alloc().buffer(buffer.readableBytes());
             decoded.writeBytes(buffer, buffer.readerIndex(), firstEscape - buffer.readerIndex());
-            for (int ri = firstEscape; ri < buffer.writerIndex(); ri++) {
+            int ri = firstEscape;
+            for (; ri < end; ri++) {
                 byte b = buffer.getByte(ri);
                 if (b == '%') {
-                    if (ri < buffer.writerIndex() - 2) {
+                    if (!last && ri >= end - 2) {
+                        // this escape sequence may continue in the next piece
+                        break;
+                    }
+                    if (ri < end - 2) {
                         int hi = StringUtil.decodeHexNibble((char) buffer.getByte(ri + 1));
                         int lo = StringUtil.decodeHexNibble((char) buffer.getByte(ri + 2));
                         if (hi != -1 && lo != -1) {
@@ -357,11 +373,11 @@ final class UrlEncodedDecoder extends AbstractDecoder implements VintageAccess.U
                 }
                 decoded.writeByte(b == '+' ? ' ' : b);
             }
+            buffer.readerIndex(ri);
             ByteBuf result = decoded;
             decoded = null;
             return result;
         } finally {
-            buffer.release();
             if (decoded != null) {
                 decoded.release();
             }
