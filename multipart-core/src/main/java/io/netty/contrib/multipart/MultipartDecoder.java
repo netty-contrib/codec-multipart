@@ -41,6 +41,12 @@ final class MultipartDecoder extends AbstractDecoder implements VintageAccess.Mu
     private static final int SUFFIX_INVALID = 1;
     private static final int SUFFIX_INCOMPLETE = 2;
 
+    /**
+     * Maximum boundary length (excluding the leading dashes) as defined by RFC 2046, section 5.1.1.
+     */
+    static final int MAX_BOUNDARY_LENGTH = 70;
+    private static final String BOUNDARY_PREFIX = "--";
+
     private final String multipartDataBoundary;
 
     private State state = State.HEADERDELIMITER;
@@ -75,6 +81,7 @@ final class MultipartDecoder extends AbstractDecoder implements VintageAccess.Mu
         super(builder);
         this.multipartDataBoundary = multipartDataBoundary;
         this.quirks = EnumSet.copyOf(builder.multipartQuirks);
+        checkBoundaryLength(multipartDataBoundary);
 
         clearPartData();
     }
@@ -85,6 +92,22 @@ final class MultipartDecoder extends AbstractDecoder implements VintageAccess.Mu
         if (hasQuirk(DecoderQuirk.RESCAN_HEADERS_ON_CHUNK_BOUNDARY)) {
             quirkHeaderStart = -1;
         }
+    }
+
+    /**
+     * Check that the given boundary (including the leading dashes) does not exceed the RFC 2046 limit, unless the
+     * {@link DecoderQuirk#ALLOW_LONG_BOUNDARY} quirk is enabled.
+     *
+     * @param boundary The boundary, including the leading dashes
+     * @return The boundary
+     */
+    private String checkBoundaryLength(String boundary) {
+        if (boundary != null && boundary.length() > MAX_BOUNDARY_LENGTH + BOUNDARY_PREFIX.length() &&
+                !hasQuirk(DecoderQuirk.ALLOW_LONG_BOUNDARY)) {
+            throw new FormDecoderException("Multipart boundary exceeds the maximum length of " +
+                    MAX_BOUNDARY_LENGTH + " characters");
+        }
+        return boundary;
     }
 
     private void clearPartData() {
@@ -344,7 +367,7 @@ final class MultipartDecoder extends AbstractDecoder implements VintageAccess.Mu
                 @Override
                 void visitAttributeValue(String attribute, String value) {
                     if (boundary) {
-                        mixedBoundary = "--" + value;
+                        mixedBoundary = checkBoundaryLength(BOUNDARY_PREFIX + value);
                     } else if (charset) {
                         try {
                             partCharset = Charset.forName(value);
@@ -386,7 +409,7 @@ final class MultipartDecoder extends AbstractDecoder implements VintageAccess.Mu
                     throw new FormDecoderException("Mixed Multipart found in a previous Mixed Multipart");
                 }
                 String values = StringUtil.substringAfter(quirkHeader[2], '=');
-                mixedBoundary = "--" + values;
+                mixedBoundary = checkBoundaryLength(BOUNDARY_PREFIX + values);
                 mixedHeader = true;
             }
         }
