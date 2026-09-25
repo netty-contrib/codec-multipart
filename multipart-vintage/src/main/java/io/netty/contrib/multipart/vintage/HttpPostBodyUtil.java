@@ -16,6 +16,7 @@
 package io.netty.contrib.multipart.vintage;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.contrib.multipart.VintageAccess;
 import io.netty.handler.codec.http.HttpConstants;
 import io.netty.handler.codec.http.HttpHeaderValidationUtil;
 
@@ -244,72 +245,7 @@ final class HttpPostBodyUtil {
      *         if {@code offset + delimiter.length} is greater than {@code buffer.capacity}
      */
     public static int findDelimiter(ByteBuf buffer, int index, byte[] delimiter, boolean precededByLineBreak) {
-        final int delimiterLength = delimiter.length;
-        final int readerIndex = buffer.readerIndex();
-        final int writerIndex = buffer.writerIndex();
-        if (delimiterLength > writerIndex - index) {
-            return -1;
-        }
-        // Knuth-Morris-Pratt search, so that the search is linear in the buffer length even for adversarial input
-        // (e.g. a long delimiter consisting mostly of the same byte). This enumerates all (possibly overlapping)
-        // occurrences of the delimiter in order, which matches the behavior of the previous naive search.
-        final int[] failure = kmpFailureFunction(delimiter);
-        int matched = 0;
-        int offset = index;
-        while (offset < writerIndex) {
-            if (matched == 0) {
-                // Fast path: skip to the next possible start of the delimiter
-                int posDelimiter = buffer.bytesBefore(offset, writerIndex - offset, delimiter[0]);
-                if (posDelimiter < 0) {
-                    return -1;
-                }
-                offset += posDelimiter;
-            }
-            byte b = buffer.getByte(offset++);
-            while (matched > 0 && b != delimiter[matched]) {
-                matched = failure[matched - 1];
-            }
-            if (b == delimiter[matched]) {
-                matched++;
-            }
-            if (matched == delimiterLength) {
-                int newOffset = offset - delimiterLength;
-                // Delimiter found, find if necessary: LF or CRLF
-                if (precededByLineBreak && newOffset > readerIndex) {
-                    if (buffer.getByte(newOffset - 1) == HttpConstants.LF) {
-                        newOffset--;
-                        // Check if CR before: not mandatory to be there
-                        if (newOffset > readerIndex && buffer.getByte(newOffset - 1) == HttpConstants.CR) {
-                            newOffset--;
-                        }
-                    } else {
-                        // Delimiter with Line Break could be further: continue with the next (overlapping) match
-                        matched = failure[delimiterLength - 1];
-                        continue;
-                    }
-                }
-                return newOffset - readerIndex;
-            }
-        }
-        return -1;
-    }
-
-    /**
-     * Compute the KMP failure function of the given pattern: {@code failure[i]} is the length of the longest proper
-     * prefix of {@code pattern[0..i]} that is also a suffix of it.
-     */
-    private static int[] kmpFailureFunction(byte[] pattern) {
-        int[] failure = new int[pattern.length];
-        int k = 0;
-        for (int i = 1; i < pattern.length; i++) {
-            while (k > 0 && pattern[i] != pattern[k]) {
-                k = failure[k - 1];
-            }
-            if (pattern[i] == pattern[k]) {
-                k++;
-            }
-            failure[i] = k;
-        }
-        return failure;
+        // Share the linear-time implementation with multipart-core
+        return VintageAccess.findDelimiter(buffer, index, delimiter, precededByLineBreak);
     }
 }

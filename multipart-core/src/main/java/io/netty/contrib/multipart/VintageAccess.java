@@ -41,6 +41,10 @@ public final class VintageAccess {
         return io.netty.contrib.multipart.MultipartDecoder.cleanString(s);
     }
 
+    public static int findDelimiter(ByteBuf buffer, int index, byte[] delimiter, boolean precededByLineBreak) {
+        return HttpPostBodyUtil.findDelimiter(buffer, index, delimiter, precededByLineBreak);
+    }
+
     public interface MultipartDecoder extends PostBodyDecoder {
         String[] getQuirkHeader();
 
