@@ -36,6 +36,7 @@ import io.netty.handler.codec.http.multipart.HttpDataFactory;
 import io.netty.handler.codec.http.multipart.InterfaceHttpData;
 import io.netty.handler.codec.http.multipart.InterfaceHttpPostRequestDecoder;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -46,15 +47,18 @@ import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -62,8 +66,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Tests for url-encoded values that are spilled to disk. These must not be materialized on the heap in one piece when
@@ -243,6 +250,202 @@ class UrlEncodedDiskAttributeTest {
             decoder.destroy();
         }
         factory.assertAllReleased();
+    }
+
+    @Test
+    void partialDataKeepsIdentity() throws IOException {
+        Random random = new Random(1);
+        byte[] expected = new byte[3 * 8192];
+        random.nextBytes(expected);
+        byte[] body = concat(ascii("a="), encode(expected, random), ascii("&b=c"));
+
+        NoMaterializeFactory factory = new NoMaterializeFactory();
+        HttpPostStandardRequestDecoder decoder = builder(factory, false).buildStandard(REQUEST);
+        try {
+            int split = body.length / 2;
+            assertNull(offer(decoder, body, 0, split, false));
+            InterfaceHttpData partial = decoder.currentPartialHttpData();
+            assertNotNull(partial);
+            assertEquals("a", partial.getName());
+
+            assertNull(offer(decoder, body, split, body.length - split, true));
+            Attribute a = (Attribute) decoder.getBodyHttpData("a");
+            assertSame(partial, a);
+            assertEquals(1, a.refCnt());
+            assertTrue(a.isCompleted());
+            assertEquals(expected.length, a.length());
+            assertArrayEquals(expected, Files.readAllBytes(a.getFile().toPath()));
+        } finally {
+            decoder.destroy();
+        }
+        factory.assertAllReleased();
+    }
+
+    @Test
+    void noFilesLeftBehind(@TempDir Path dir) throws IOException {
+        Random random = new Random(2);
+        byte[] large = new byte[3 * 8192];
+        random.nextBytes(large);
+        byte[] encodedLarge = encode(large, random);
+        // spills to disk when received, but is small enough for memory once decoded
+        byte[] encodedSmall = ascii("%41%42%43%44%45%46%47%48%49%4a%4b%4c");
+        byte[][] bodies = {
+                concat(ascii("a="), encodedLarge, ascii("&b="), encodedSmall, ascii("&c=d")),
+                concat(ascii("a="), encodedLarge, ascii("%zz")),
+        };
+        for (int i = 0; i < bodies.length; i++) {
+            byte[] body = bodies[i];
+            boolean valid = i == 0;
+            for (boolean mixed : new boolean[]{false, true}) {
+                DefaultHttpDataFactory factory = mixed ? new DefaultHttpDataFactory(16) :
+                        new DefaultHttpDataFactory(true);
+                factory.setBaseDir(dir.toString());
+                HttpPostStandardRequestDecoder decoder = builder(factory, true).buildStandard(REQUEST);
+                try {
+                    Exception e = offer(decoder, body, 0, body.length, true);
+                    if (valid) {
+                        assertNull(e);
+                        int onDisk = 0;
+                        for (InterfaceHttpData data : decoder.getBodyHttpDatas()) {
+                            if (!((Attribute) data).isInMemory()) {
+                                onDisk++;
+                            }
+                        }
+                        // no leftover files of the undecoded content or of the temporary decoded content
+                        assertEquals(onDisk, listFiles(dir).size());
+                        assertArrayEquals(large, ((Attribute) decoder.getBodyHttpData("a")).get());
+                        assertArrayEquals(ascii("ABCDEFGHIJKL"), ((Attribute) decoder.getBodyHttpData("b")).get());
+                    } else {
+                        assertNotNull(e);
+                    }
+                } finally {
+                    decoder.destroy();
+                }
+                assertEquals(List.of(), listFiles(dir));
+            }
+        }
+    }
+
+    @Test
+    void decodedFileIsOnlyAccessibleByOwner(@TempDir Path dir) throws IOException {
+        assumeTrue(FileSystems.getDefault().supportedFileAttributeViews().contains("posix"));
+        byte[] value = new byte[20_000];
+        Arrays.fill(value, (byte) 'x');
+        byte[] body = concat(ascii("a=%41"), value, ascii("&b="), value);
+        for (boolean mixed : new boolean[]{false, true}) {
+            DefaultHttpDataFactory factory = mixed ? new DefaultHttpDataFactory(16) :
+                    new DefaultHttpDataFactory(true);
+            factory.setBaseDir(dir.toString());
+            HttpPostStandardRequestDecoder decoder = builder(factory, false).buildStandard(REQUEST);
+            try {
+                assertNull(offer(decoder, body, 0, body.length, true));
+                for (String name : new String[]{"a", "b"}) {
+                    Attribute attribute = (Attribute) decoder.getBodyHttpData(name);
+                    assertFalse(attribute.isInMemory());
+                    assertEquals(EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+                            Files.getPosixFilePermissions(attribute.getFile().toPath()), name);
+                }
+                assertArrayEquals(concat(ascii("A"), value), ((Attribute) decoder.getBodyHttpData("a")).get());
+            } finally {
+                decoder.destroy();
+            }
+        }
+    }
+
+    @Test
+    void valueWithoutEscapesIsNotCopied() throws IOException {
+        byte[] value = new byte[20_000];
+        Arrays.fill(value, (byte) 'x');
+        NoMaterializeFactory factory = new NoMaterializeFactory();
+        HttpPostStandardRequestDecoder decoder = builder(factory, false).buildStandard(REQUEST);
+        try {
+            // escapes in the first, the middle and the last http chunk of a value
+            offerChunked(decoder, concat(ascii("a="), value, ascii("&b=%41"), value, ascii("&c="), value,
+                    ascii("+&d="), value, ascii("+"), value, ascii("&e=f")), 4096);
+            assertArrayEquals(value, Files.readAllBytes(((Attribute) decoder.getBodyHttpData("a")).getFile().toPath()));
+            assertArrayEquals(concat(ascii("A"), value),
+                    Files.readAllBytes(((Attribute) decoder.getBodyHttpData("b")).getFile().toPath()));
+            assertArrayEquals(concat(value, ascii(" ")),
+                    Files.readAllBytes(((Attribute) decoder.getBodyHttpData("c")).getFile().toPath()));
+            assertArrayEquals(concat(value, ascii(" "), value),
+                    Files.readAllBytes(((Attribute) decoder.getBodyHttpData("d")).getFile().toPath()));
+            // one temporary attribute each for b, c and d, but none for a and e
+            assertEquals(5 + 3, factory.created.size());
+        } finally {
+            decoder.destroy();
+        }
+        factory.assertAllReleased();
+    }
+
+    @Test
+    void factoryRemovingByEquals(@TempDir Path dir) throws IOException {
+        List<HttpData> tracked = new ArrayList<>();
+        HttpDataFactory factory = new DefaultHttpDataFactory(true) {
+            @Override
+            public Attribute createAttribute(HttpRequest request, String name) {
+                Attribute attribute = new DiskAttribute(name, StandardCharsets.UTF_8, dir.toString(), false);
+                tracked.add(attribute);
+                return attribute;
+            }
+
+            @Override
+            public void removeHttpDataFromClean(HttpRequest request, InterfaceHttpData data) {
+                tracked.remove(data);
+            }
+
+            @Override
+            public void cleanRequestHttpData(HttpRequest request) {
+                for (HttpData data : tracked) {
+                    data.release();
+                }
+                tracked.clear();
+            }
+        };
+        HttpPostStandardRequestDecoder decoder = builder(factory, false).buildStandard(REQUEST);
+        List<InterfaceHttpData> datas;
+        try {
+            byte[] body = ascii("a=%41%42&b=c");
+            assertNull(offer(decoder, body, 0, body.length, true));
+            datas = new ArrayList<>(decoder.getBodyHttpDatas());
+            assertEquals(2, datas.size());
+        } finally {
+            decoder.destroy();
+        }
+        for (InterfaceHttpData data : datas) {
+            assertEquals(0, data.refCnt(), data.getName());
+        }
+        assertEquals(List.of(), listFiles(dir));
+    }
+
+    @Test
+    void raisedMaxSizeOfPartialDataIsKept() throws IOException {
+        byte[] value = new byte[5000];
+        Arrays.fill(value, (byte) 'x');
+        byte[] body = concat(ascii("a=%41"), value);
+
+        NoMaterializeFactory factory = new NoMaterializeFactory();
+        factory.setMaxLimit(100);
+        HttpPostStandardRequestDecoder decoder = builder(factory, false).buildStandard(REQUEST);
+        try {
+            assertNull(offer(decoder, body, 0, 30, false));
+            ((HttpData) decoder.currentPartialHttpData()).setMaxSize(1_000_000);
+            assertNull(offer(decoder, body, 30, body.length - 30, true));
+            assertArrayEquals(concat(ascii("A"), value),
+                    Files.readAllBytes(((Attribute) decoder.getBodyHttpData("a")).getFile().toPath()));
+        } finally {
+            decoder.destroy();
+        }
+        factory.assertAllReleased();
+    }
+
+    private static byte[] ascii(String s) {
+        return s.getBytes(StandardCharsets.US_ASCII);
+    }
+
+    private static List<Path> listFiles(Path dir) throws IOException {
+        try (Stream<Path> list = Files.list(dir)) {
+            return list.collect(Collectors.toList());
+        }
     }
 
     static Stream<Path> comparisonInputs() throws IOException, URISyntaxException {

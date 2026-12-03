@@ -34,6 +34,7 @@ import io.netty.handler.codec.http.multipart.HttpData;
 import io.netty.handler.codec.http.multipart.HttpDataFactory;
 import io.netty.handler.codec.http.multipart.InterfaceHttpData;
 import io.netty.handler.codec.http.multipart.InterfaceHttpPostRequestDecoder;
+import io.netty.util.ByteProcessor;
 import io.netty.util.internal.PlatformDependent;
 
 import java.io.IOException;
@@ -58,6 +59,11 @@ public class HttpPostStandardRequestDecoder implements InterfaceHttpPostRequestD
      * Size of the pieces in which attribute content that is not held in memory is read back for percent-decoding.
      */
     private static final int DECODE_CHUNK_SIZE = 8192;
+
+    /**
+     * Finds the first byte that needs percent-decoding. Stateless, so it can be shared.
+     */
+    private static final ByteProcessor FIND_ESCAPE = value -> value != '%' && value != '+';
 
     /**
      * Factory used to create InterfaceHttpData
@@ -96,6 +102,11 @@ public class HttpPostStandardRequestDecoder implements InterfaceHttpPostRequestD
      * The current Attribute that is currently in decode process
      */
     private Attribute currentAttribute;
+
+    /**
+     * Whether the content of {@link #currentAttribute} received so far contains anything that needs percent-decoding
+     */
+    private boolean currentAttributeNeedsDecoding;
 
     private boolean destroyed;
 
@@ -430,8 +441,13 @@ public class HttpPostStandardRequestDecoder implements InterfaceHttpPostRequestD
                 if (event == PostBodyDecoder.Event.HEADER) {
                     currentAttribute = factory.createAttribute(request,
                             ((ContentDisposition) decoder.parsedHeaderValue()).name());
+                    currentAttributeNeedsDecoding = false;
                 } else if (event == PostBodyDecoder.Event.CONTENT) {
-                    currentAttribute.addContent(decoder.undecodedContent(), false);
+                    ByteBuf content = decoder.undecodedContent();
+                    if (!currentAttributeNeedsDecoding && content.forEachByte(FIND_ESCAPE) != -1) {
+                        currentAttributeNeedsDecoding = true;
+                    }
+                    currentAttribute.addContent(content, false);
                 } else if (event == PostBodyDecoder.Event.FIELD_COMPLETE) {
                     if (decoder.isKeyWithoutValue()) {
                         // netty 4 uses setValue here, which does not mark disk attributes as completed
@@ -442,9 +458,8 @@ public class HttpPostStandardRequestDecoder implements InterfaceHttpPostRequestD
                     }
                     currentAttribute.addContent(Unpooled.EMPTY_BUFFER, true);
                     // in netty 4, decoding happens late: the partial data exposed through currentPartialHttpData is
-                    // not percent-decoded yet, and decoding errors are only reported once the field completes. The
-                    // decoded attribute may replace (and release) currentAttribute.
-                    currentAttribute = decodeCompletedAttribute(currentAttribute);
+                    // not percent-decoded yet, and decoding errors are only reported once the field completes.
+                    decodeCompletedAttribute(currentAttribute);
 
                     addHttpData(currentAttribute);
                     currentAttribute = null;
@@ -458,40 +473,46 @@ public class HttpPostStandardRequestDecoder implements InterfaceHttpPostRequestD
     }
 
     /**
-     * Percent-decode the content of a completed attribute.
+     * Percent-decode the content of a completed attribute, in place.
      * <p>
-     * If the content is held in memory, the decoded content replaces it in the same attribute. Otherwise, the content
-     * was spilled to disk and may be arbitrarily large, so it must not be loaded onto the heap in one piece. Instead,
-     * it is read back and decoded in pieces of {@link #DECODE_CHUNK_SIZE} bytes, and the decoded pieces are written to
-     * a new attribute created by the {@link #factory}. The original attribute (which may have been exposed through
-     * {@link #currentPartialHttpData()}) is then released, which also deletes its file.
+     * If the content is held in memory, the decoded content replaces it directly. Otherwise, the content was spilled
+     * to disk and may be arbitrarily large, so it must not be loaded onto the heap in one piece. If it contains
+     * nothing to decode, it is left as is. Otherwise, it is read back and decoded in pieces of
+     * {@link #DECODE_CHUNK_SIZE} bytes, and the decoded pieces are written to a temporary attribute created by the
+     * {@link #factory}. The decoded content is then copied back into the given attribute, so that it stays the same
+     * object as the one returned by {@link #currentPartialHttpData()} while the value was being received.
      *
-     * @param undecoded The completed attribute, containing the percent-encoded content
-     * @return The attribute with the decoded content, either {@code undecoded} itself or its replacement
+     * @param attribute The completed attribute, containing the percent-encoded content
      * @throws IOException on I/O error, or if the decoded content exceeds the maximum attribute size
      * @throws FormDecoderException on invalid percent-encoding (depending on quirks)
      */
-    private Attribute decodeCompletedAttribute(Attribute undecoded) throws IOException {
-        if (undecoded.isInMemory()) {
+    private void decodeCompletedAttribute(Attribute attribute) throws IOException {
+        if (attribute.isInMemory()) {
             // decodeComponent does not modify the attribute content, which may be shared with the caller's
             // HttpContent buffer. It advances the reader index of its input, so pass a duplicate.
-            undecoded.setContent(decoder.decodeComponent(undecoded.getByteBuf().duplicate(), false, true));
-            return undecoded;
+            attribute.setContent(decoder.decodeComponent(attribute.getByteBuf().duplicate(), false, true));
+            return;
+        }
+        if (!currentAttributeNeedsDecoding) {
+            return;
         }
 
-        Attribute decoded = factory.createAttribute(request, undecoded.getName());
-        boolean success = false;
+        // The temporary attribute stays registered with the factory, which releases it when the request is cleaned
+        // up. Its storage is deleted at the end of this method. It is not removed from the factory here, because
+        // factories may remove by equals(), and attributes with the same name are equal.
+        Attribute decoded = factory.createAttribute(request, attribute.getName());
+        decoded.setMaxSize(attribute.getMaxSize());
         // undecoded bytes at the end of the previous piece: an escape sequence that may continue in this piece
         ByteBuf carry = Unpooled.EMPTY_BUFFER;
         try {
             // getChunk starts over from the beginning once the end of the file is reached, so track the remaining
             // length ourselves
-            long remaining = undecoded.length();
+            long remaining = attribute.length();
             boolean last;
             do {
                 ByteBuf chunk = Unpooled.EMPTY_BUFFER;
                 if (remaining > 0) {
-                    chunk = undecoded.getChunk((int) Math.min(DECODE_CHUNK_SIZE, remaining));
+                    chunk = attribute.getChunk((int) Math.min(DECODE_CHUNK_SIZE, remaining));
                     if (!chunk.isReadable()) {
                         chunk.release();
                         throw new IOException("Unexpected end of attribute content");
@@ -510,17 +531,28 @@ public class HttpPostStandardRequestDecoder implements InterfaceHttpPostRequestD
                 }
                 decoded.addContent(decodedPiece, last);
             } while (!last);
-            success = true;
+
+            // Replace the undecoded content with the decoded content. Delete the storage first, so that the decoded
+            // content is written to a fresh temporary file (created with restrictive permissions) instead of the
+            // undecoded file being recreated. This also closes the file that getChunk was reading from.
+            attribute.delete();
+            attribute.setContent(Unpooled.EMPTY_BUFFER);
+            remaining = decoded.length();
+            while (remaining > 0) {
+                ByteBuf chunk = decoded.getChunk((int) Math.min(DECODE_CHUNK_SIZE, remaining));
+                int length = chunk.readableBytes();
+                if (length == 0) {
+                    chunk.release();
+                    throw new IOException("Unexpected end of decoded attribute content");
+                }
+                remaining -= length;
+                attribute.addContent(chunk, false);
+            }
+            attribute.addContent(Unpooled.EMPTY_BUFFER, true);
         } finally {
             carry.release();
-            if (!success) {
-                factory.removeHttpDataFromClean(request, decoded);
-                decoded.release();
-            }
+            decoded.delete();
         }
-        factory.removeHttpDataFromClean(request, undecoded);
-        undecoded.release();
-        return decoded;
     }
 
     /**
