@@ -41,6 +41,7 @@ import java.util.List;
 
 import static io.netty.handler.codec.http.DefaultHttpHeadersFactory.headersFactory;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class HttpPostStandardRequestDecoderTest {
 
@@ -330,9 +331,8 @@ class HttpPostStandardRequestDecoderTest {
                     for (InterfaceHttpData data : decoder.getBodyHttpDatas()) {
                         Attribute attribute = (Attribute) data;
                         String message = requestBody + " " + factoryType + " quirks=" + quirks + " " + data.getName();
-                        // like netty 4, disk attributes for keys without '=' are not marked as completed
-                        boolean expectCompleted = !"disk".equals(factoryType) || !noValue.contains(data.getName());
-                        assertEquals(expectCompleted, attribute.isCompleted(), message);
+                        // since netty 4.2.19, disk attributes with empty content are marked as completed too
+                        assertTrue(attribute.isCompleted(), message);
                         if (noValue.contains(data.getName())) {
                             assertEquals("", attribute.getValue(), message);
                             assertEquals(0, attribute.length(), message);
