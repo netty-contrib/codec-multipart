@@ -41,7 +41,6 @@ import io.netty.handler.codec.http.multipart.HttpDataFactory;
 import io.netty.handler.codec.http.multipart.InterfaceHttpData;
 import io.netty.handler.stream.ChunkedInput;
 import io.netty.util.internal.ObjectUtil;
-import io.netty.util.internal.PlatformDependent;
 import io.netty.util.internal.StringUtil;
 
 import java.io.File;
@@ -54,6 +53,7 @@ import java.util.List;
 import java.util.ListIterator;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 import java.util.regex.Pattern;
 
 import static io.netty.buffer.Unpooled.wrappedBuffer;
@@ -296,8 +296,9 @@ public class HttpPostRequestEncoder implements ChunkedInput<HttpContent> {
      * @return a newly generated Delimiter (either for DATA or MIXED)
      */
     private static String getNewMultipartDelimiter() {
-        // construct a generated delimiter
-        return Long.toHexString(PlatformDependent.threadLocalRandom().nextLong());
+        // construct a generated delimiter. It must not be predictable, as whoever can guess it can inject
+        // additional parts through the content of a part, so use a random UUID, which comes from SecureRandom.
+        return UUID.randomUUID().toString().replace("-", "");
     }
 
     /**
@@ -1276,7 +1277,7 @@ public class HttpPostRequestEncoder implements ChunkedInput<HttpContent> {
 
         @Override
         public FullHttpRequest copy() {
-            return replace(content().copy());
+            return replaceAndReleaseOnFailure(content().copy());
         }
 
         @Override
@@ -1286,7 +1287,7 @@ public class HttpPostRequestEncoder implements ChunkedInput<HttpContent> {
 
         @Override
         public FullHttpRequest retainedDuplicate() {
-            return replace(content().retainedDuplicate());
+            return replaceAndReleaseOnFailure(content().retainedDuplicate());
         }
 
         @Override
@@ -1295,6 +1296,15 @@ public class HttpPostRequestEncoder implements ChunkedInput<HttpContent> {
             duplicate.headers().set(headers());
             duplicate.trailingHeaders().set(trailingHeaders());
             return duplicate;
+        }
+
+        private FullHttpRequest replaceAndReleaseOnFailure(ByteBuf content) {
+            try {
+                return replace(content);
+            } catch (Throwable cause) {
+                content.release();
+                throw cause;
+            }
         }
 
         @Override
