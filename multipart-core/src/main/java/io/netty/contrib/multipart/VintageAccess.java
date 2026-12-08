@@ -41,6 +41,10 @@ public final class VintageAccess {
         return io.netty.contrib.multipart.MultipartDecoder.cleanString(s);
     }
 
+    public static int findDelimiter(ByteBuf buffer, int index, byte[] delimiter, boolean precededByLineBreak) {
+        return HttpPostBodyUtil.findDelimiter(buffer, index, delimiter, precededByLineBreak);
+    }
+
     public interface MultipartDecoder extends PostBodyDecoder {
         String[] getQuirkHeader();
 
@@ -68,11 +72,12 @@ public final class VintageAccess {
         ByteBuf undecodedContent();
 
         /**
-         * Percent-decode the given buffer without modifying it. Takes ownership of the input buffer (also on
-         * failure) and returns a buffer owned by the caller, which may be the same instance if nothing needed
-         * decoding.
+         * Percent-decode a component, possibly in multiple pieces, without modifying or taking ownership of the input
+         * buffer. The input's reader index is advanced past the decoded bytes. If {@code last} is {@code false}, a
+         * trailing {@code %} that is followed by fewer than two bytes is left readable, and must be prepended to the
+         * next piece. Returns a buffer owned by the caller.
          */
-        ByteBuf decodeComponent(ByteBuf buffer, boolean key);
+        ByteBuf decodeComponent(ByteBuf buffer, boolean key, boolean last);
 
         int getCompactionThreshold();
 

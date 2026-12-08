@@ -16,6 +16,7 @@
 package io.netty.contrib.multipart.vintage;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.contrib.multipart.VintageAccess;
 import io.netty.handler.codec.http.HttpConstants;
 import io.netty.handler.codec.http.HttpHeaderValidationUtil;
 
@@ -244,52 +245,7 @@ final class HttpPostBodyUtil {
      *         if {@code offset + delimiter.length} is greater than {@code buffer.capacity}
      */
     public static int findDelimiter(ByteBuf buffer, int index, byte[] delimiter, boolean precededByLineBreak) {
-        final int delimiterLength = delimiter.length;
-        final int readerIndex = buffer.readerIndex();
-        final int writerIndex = buffer.writerIndex();
-        int toRead = writerIndex - index;
-        int newOffset = index;
-        boolean delimiterNotFound = true;
-        while (delimiterNotFound && delimiterLength <= toRead) {
-            // Find first position: delimiter
-            int posDelimiter = buffer.bytesBefore(newOffset, toRead, delimiter[0]);
-            if (posDelimiter < 0) {
-                return -1;
-            }
-            newOffset += posDelimiter;
-            toRead -= posDelimiter;
-            // Now check for delimiter
-            if (toRead >= delimiterLength) {
-                delimiterNotFound = false;
-                for (int i = 0; i < delimiterLength; i++) {
-                    if (buffer.getByte(newOffset + i) != delimiter[i]) {
-                        newOffset++;
-                        toRead--;
-                        delimiterNotFound = true;
-                        break;
-                    }
-                }
-            }
-            if (!delimiterNotFound) {
-                // Delimiter found, find if necessary: LF or CRLF
-                if (precededByLineBreak && newOffset > readerIndex) {
-                    if (buffer.getByte(newOffset - 1) == HttpConstants.LF) {
-                        newOffset--;
-                        // Check if CR before: not mandatory to be there
-                        if (newOffset > readerIndex && buffer.getByte(newOffset - 1) == HttpConstants.CR) {
-                            newOffset--;
-                        }
-                    } else {
-                        // Delimiter with Line Break could be further: iterate after first char of delimiter
-                        newOffset++;
-                        toRead--;
-                        delimiterNotFound = true;
-                        continue;
-                    }
-                }
-                return newOffset - readerIndex;
-            }
-        }
-        return -1;
+        // Share the linear-time implementation with multipart-core
+        return VintageAccess.findDelimiter(buffer, index, delimiter, precededByLineBreak);
     }
 }

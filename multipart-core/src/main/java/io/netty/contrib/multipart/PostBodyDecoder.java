@@ -318,6 +318,8 @@ public interface PostBodyDecoder extends Closeable {
          *
          * @param boundary The boundary
          * @return A multipart decoder
+         * @throws FormDecoderException If the boundary is longer than the 70 characters permitted by RFC 2046, and
+         *                              the {@link DecoderQuirk#ALLOW_LONG_BOUNDARY} quirk is not enabled
          */
         public PostBodyDecoder forMultipartBoundary(String boundary) {
             return forBoundary0("--" + boundary);

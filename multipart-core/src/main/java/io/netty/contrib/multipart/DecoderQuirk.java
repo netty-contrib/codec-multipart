@@ -158,6 +158,13 @@ public enum DecoderQuirk {
      */
     ALLOW_MISSING_CLOSE_DELIMITER,
 
+    /**
+     * RFC 2046 limits multipart boundaries to 70 characters, and by default, longer boundaries (of the top-level
+     * multipart body or of a nested multipart/mixed part) are rejected with a {@link FormDecoderException}. The old
+     * parser accepted boundaries of any length. This quirk disables the length check.
+     */
+    ALLOW_LONG_BOUNDARY,
+
     // URL ENCODED
 
     /**
